@@ -1,0 +1,8 @@
+/output
+/temp
+/config.py
+/logs
+/.venv
+/__pycache__
+*.pyc
+videos.db
