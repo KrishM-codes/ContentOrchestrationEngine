@@ -141,24 +141,24 @@ class VoiceEngine:
         samples, sr = kokoro.create(
             text,
             voice=config.VOICE_MODEL,
-            speed=1.0,       # we apply our own timing after
+            speed=config.VOICE_SPEED,       # we apply our own timing after
             lang="en-us",
         )
 
         # Apply cinematic audio processing
-        logger.info(
-            "Processing audio (speed=%.2f, pitch=%.1f semitones)…",
-            config.VOICE_SPEED,
-            config.VOICE_PITCH_SEMITONES,
-        )
-        processed, sr = self._process_audio(
-            samples, sr,
-            speed=config.VOICE_SPEED,
-            pitch_semitones=config.VOICE_PITCH_SEMITONES,
-        )
+        # logger.info(
+        #     "Processing audio (speed=%.2f, pitch=%.1f semitones)…",
+        #     config.VOICE_SPEED,
+        #     config.VOICE_PITCH_SEMITONES,
+        # )
+        # processed, sr = self._process_audio(
+        #     samples, sr,
+        #     speed=config.VOICE_SPEED,
+        #     pitch_semitones=config.VOICE_PITCH_SEMITONES,
+        # )
 
-        sf.write(str(out_path), processed, sr)
-        logger.info("Audio saved → %s  (%.1f s)", out_path, len(processed) / sr)
+        sf.write(str(out_path), samples, int(sr*config.VOICE_SPEED))
+        logger.info("Audio saved → %s  (%.1f s)", out_path, len(samples) / (sr*config.VOICE_SPEED))
         return out_path
 
     # ── DB-aware method ────────────────────────────────

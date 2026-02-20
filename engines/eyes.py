@@ -54,45 +54,61 @@ class EyesEngine:
         send_message(driver, prompt_text)
         logger.info("Image prompt sent - waiting for generation...")
 
-    # -- polling for the generated image -------------------------
-    def _poll_image_url(self) -> str:
+    # -- image URL snapshot helper ------------------------------
+    _IMG_SELECTORS = [
+        "img.image",
+        "img[src*='lh3.googleusercontent.com/gg-dl']",
+        "img[src*='lh3.googleusercontent.com']",
+        "message-content img",
+        ".response-container img",
+        "model-response img",
+        ".generated-image img",
+        "img[src*='generated']",
+    ]
+
+    def _get_all_image_urls(self) -> set:
         """
-        Wait for Gemini to finish generating, then extract the highest-res
-        image URL from the last response block.
+        Snapshot every image src currently visible on the page.
+        Called BEFORE sending a prompt so we can identify NEW images afterwards.
         """
         driver = self._get_driver()
-        time.sleep(10)  # give Gemini time to start rendering
+        urls: set[str] = set()
+        try:
+            for sel in self._IMG_SELECTORS:
+                for el in driver.find_elements(By.CSS_SELECTOR, sel):
+                    src = el.get_attribute("src")
+                    if src and src.startswith("http"):
+                        urls.add(src)
+        except Exception:
+            pass
+        return urls
 
-        img_url = None
-        for attempt in range(60):  # up to ~3 min
+    # -- polling for the generated image -------------------------
+    def _poll_image_url(self, baseline_urls: set) -> str:
+        """
+        Wait for Gemini to produce an image whose URL was NOT present
+        before the prompt was sent (baseline_urls).  This guarantees we
+        always capture the image that corresponds to the current prompt
+        rather than one from a previous generation.
+        """
+        driver = self._get_driver()
+        time.sleep(12)  # let Gemini start rendering before first poll
+
+        for attempt in range(72):  # up to ~3.5 min
             try:
-                # Look for <img> tags inside the response area
-                img_selectors = [
-                    "img.image",                                       # Gemini generated image class
-                    "img[src*='lh3.googleusercontent.com/gg-dl']",    # Google image CDN path
-                    "img[src*='lh3.googleusercontent.com']",
-                    "message-content img",
-                    ".response-container img",
-                    "model-response img",
-                    ".generated-image img",
-                    "img[src*='generated']",
-                ]
-                for sel in img_selectors:
-                    imgs = driver.find_elements(By.CSS_SELECTOR, sel)
-                    if imgs:
-                        # Pick the last (most recent) image
-                        candidate = imgs[-1].get_attribute("src")
-                        if candidate and candidate.startswith("http"):
-                            img_url = candidate
-                            break
+                current_urls = self._get_all_image_urls()
+                new_urls = current_urls - baseline_urls
 
-                if img_url:
-                    # Try upgrading Google-hosted URLs to max resolution
-                    img_url = self._upgrade_url(img_url)
-                    if self._validate_size(img_url):
-                        return img_url
-                    else:
-                        img_url = None  # keep polling
+                if new_urls:
+                    # Prefer the last-inserted URL (most recent Gemini response)
+                    for candidate in reversed(list(new_urls)):
+                        upgraded = self._upgrade_url(candidate)
+                        if self._validate_size(upgraded):
+                            logger.info(
+                                "Found new image (attempt %d, %d new URLs in DOM)",
+                                attempt, len(new_urls),
+                            )
+                            return upgraded
 
             except Exception as exc:
                 logger.debug("Polling attempt %d: %s", attempt, exc)
@@ -172,15 +188,21 @@ class EyesEngine:
         paths: list[Path] = []
         for idx, scene in enumerate(prompts, 1):
             full_prompt = IMAGE_PROMPT_TEMPLATE.format(scene_description=scene)
-            logger.info("Image %d/%d - sending prompt...", idx, len(prompts))
+
+            # ── CRITICAL: snapshot BEFORE sending so we detect only NEW images ──
+            baseline_urls = self._get_all_image_urls()
+            logger.info(
+                "Image %d/%d - baseline %d images in DOM, sending prompt...",
+                idx, len(prompts), len(baseline_urls),
+            )
 
             self._send_image_prompt(full_prompt)
-            url = self._poll_image_url()
+            url = self._poll_image_url(baseline_urls)
             dest = output_dir / f"scene_{idx}.png"
             self._download(url, dest)
             paths.append(dest)
 
-            # Small pause between successive prompts
+            # Brief pause before next prompt
             time.sleep(3)
 
         return paths

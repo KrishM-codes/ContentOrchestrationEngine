@@ -83,10 +83,151 @@ def _create_vignette(w: int, h: int, strength: float = 0.55) -> np.ndarray:
     return np.stack([mask, mask, mask], axis=-1).astype(np.float32)
 
 
-def _create_grain_frame(w: int, h: int, intensity: float = 12.0) -> np.ndarray:
-    """Single frame of film-grain noise (uint8, h×w×3)."""
-    noise = np.random.normal(0, intensity, (h, w, 3)).astype(np.float32)
-    return noise
+def _create_organic_grain_overlay(w: int, h: int, seed: int = 0) -> np.ndarray:
+    """
+    Generate organic, unevenly-distributed film grain (like the reference image).
+
+    Three layers composited with a low-frequency spatial variation map:
+      1. Fine base dust      — exponential heavy-tail, 0.8% frame coverage
+      2. Medium speckles     — scattered points softly spread 1-2 px
+      3. Rare large blobs    — irregular bright particles
+      4. Spatial variation   — low-freq map so grain is heavier in patches
+
+    Returns float32 (h, w, 3) in range 0-1 for screen-blend compositing.
+    """
+    rng = np.random.RandomState(seed)
+
+    # Layer 1: fine base dust
+    fine = rng.exponential(0.015, (h, w)).astype(np.float32)
+    fine_mask = (rng.random((h, w)) < 0.008).astype(np.float32)
+    fine = np.clip(fine * fine_mask, 0.0, 0.45)
+
+    # Layer 2: medium speckles (sparser, brighter)
+    med = np.zeros((h, w), dtype=np.float32)
+    n_med = int(w * h * 0.0012)
+    xs_m = rng.randint(0, w, n_med)
+    ys_m = rng.randint(0, h, n_med)
+    med[ys_m, xs_m] = rng.uniform(0.35, 1.0, n_med).astype(np.float32)
+    try:
+        from scipy.ndimage import uniform_filter
+        med = uniform_filter(med, size=2)
+    except Exception:
+        pass
+    med = np.clip(med * 2.2, 0.0, 1.0)
+
+    # Layer 3: rare large irregular blobs
+    large = np.zeros((h, w), dtype=np.float32)
+    n_large = max(1, int(w * h * 0.00006))
+    for _ in range(n_large):
+        x = rng.randint(3, w - 3)
+        y = rng.randint(3, h - 3)
+        r = rng.randint(2, 7)
+        b = rng.uniform(0.5, 1.0)
+        y1, y2 = max(0, y - r), min(h, y + r)
+        x1, x2 = max(0, x - r), min(w, x + r)
+        ph, pw = y2 - y1, x2 - x1
+        if ph > 0 and pw > 0:
+            large[y1:y2, x1:x2] = np.clip(
+                large[y1:y2, x1:x2] + b * rng.uniform(0.3, 1.0, (ph, pw)).astype(np.float32), 0, 1
+            )
+
+    # Layer 4: spatial variation map (low-freq — makes grain clumped/uneven)
+    var_map = rng.uniform(0.3, 1.0, (7, 5)).astype(np.float32)
+    var_img = Image.fromarray((var_map * 255).astype(np.uint8)).resize((w, h), Image.BILINEAR)
+    variation = np.array(var_img).astype(np.float32) / 255.0
+
+    combined = np.clip((fine * 1.3 + med * 0.9 + large * 0.55) * variation, 0.0, 1.0)
+    return np.stack([combined, combined, combined], axis=-1)
+
+
+_GRAIN_TILES: list[np.ndarray] = []
+_GRAIN_TILE_W: int = 0
+_GRAIN_TILE_H: int = 0
+
+
+def _get_grain_tiles(w: int, h: int) -> list[np.ndarray]:
+    """Return (or generate) 16 pre-computed grain tiles for efficient animation cycling."""
+    global _GRAIN_TILES, _GRAIN_TILE_W, _GRAIN_TILE_H
+    if _GRAIN_TILES and _GRAIN_TILE_W == w and _GRAIN_TILE_H == h:
+        return _GRAIN_TILES
+    logger.info("Pre-computing grain tiles (%dx%d) …", w, h)
+    _GRAIN_TILES    = [_create_organic_grain_overlay(w, h, seed=i) for i in range(16)]
+    _GRAIN_TILE_W   = w
+    _GRAIN_TILE_H   = h
+    return _GRAIN_TILES
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  Scene-specific visual effect classes
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+class _FlakeEffect:
+    """Animated white snow / dust flakes slowly drifting downward."""
+
+    def __init__(self, w: int, h: int, n_flakes: int = 90, seed: int = 0):
+        rng        = np.random.RandomState(seed)
+        self.w, self.h = w, h
+        self.n     = n_flakes
+        self.x0    = rng.uniform(0, w, n_flakes).astype(np.float32)
+        self.y0    = rng.uniform(0, h, n_flakes).astype(np.float32)
+        self.r     = rng.randint(1, 6, n_flakes)
+        self.vx    = rng.uniform(-4.0,  4.0, n_flakes).astype(np.float32)
+        self.vy    = rng.uniform(10.0, 32.0, n_flakes).astype(np.float32)
+        self.alpha = rng.uniform(0.28, 0.85, n_flakes).astype(np.float32)
+
+    def render(self, t: float) -> np.ndarray:
+        """Return float32 (h, w, 3) overlay for screen blending."""
+        img  = Image.new("L", (self.w, self.h), 0)
+        draw = ImageDraw.Draw(img)
+        for i in range(self.n):
+            x = int((self.x0[i] + self.vx[i] * t) % self.w)
+            y = int((self.y0[i] + self.vy[i] * t) % self.h)
+            r = int(self.r[i])
+            a = int(self.alpha[i] * 255)
+            draw.ellipse([x - r, y - r, x + r, y + r], fill=a)
+        arr = np.array(img).astype(np.float32) / 255.0
+        return np.stack([arr, arr, arr], axis=-1)
+
+
+class _RaysEffect:
+    """Diagonal god-ray streaks that drift slowly across the frame."""
+
+    def __init__(self, w: int, h: int, n_rays: int = 3, seed: int = 0):
+        rng         = np.random.RandomState(seed + 100)
+        self.w, self.h = w, h
+        self.n      = n_rays
+        self.cx     = rng.uniform(0.15, 0.85, n_rays).astype(np.float32)
+        self.angle  = rng.uniform(20.0, 60.0, n_rays).astype(np.float32)
+        self.width  = rng.uniform(0.05, 0.14, n_rays).astype(np.float32)
+        self.bright = rng.uniform(0.08, 0.20, n_rays).astype(np.float32)
+        self.spd    = rng.uniform(-0.015, 0.015, n_rays).astype(np.float32)
+        Y, X        = np.mgrid[0:h, 0:w]
+        self._Xn    = (X / w).astype(np.float32)
+        self._Yn    = (Y / h).astype(np.float32)
+
+    def render(self, t: float) -> np.ndarray:
+        overlay = np.zeros((self.h, self.w), dtype=np.float32)
+        for i in range(self.n):
+            cx      = float(self.cx[i]) + float(self.spd[i]) * t
+            ang     = float(self.angle[i]) * math.pi / 180.0
+            dist    = (self._Xn - cx) * math.cos(ang) + self._Yn * (-math.sin(ang))
+            w_sq    = 2.0 * float(self.width[i]) ** 2
+            ray     = np.exp(-(dist ** 2) / w_sq) * float(self.bright[i])
+            overlay = np.maximum(overlay, ray.astype(np.float32))
+        return np.stack([overlay, overlay, overlay], axis=-1)
+
+
+def _apply_glow_bloom(f32: np.ndarray, strength: float = 0.22) -> np.ndarray:
+    """Soft bloom: blur only the bright areas and screen-blend them back."""
+    lum     = (0.299 * f32[:, :, 0] + 0.587 * f32[:, :, 1]
+               + 0.114 * f32[:, :, 2]).astype(np.float32)
+    bright  = np.clip((lum - 0.52) * 2.4, 0.0, 1.0)
+    bright3 = np.stack([bright, bright, bright], axis=-1)
+    src     = (bright3 * f32 * 255.0).clip(0, 255).astype(np.uint8)
+    blurred = np.array(
+        Image.fromarray(src).filter(ImageFilter.GaussianBlur(radius=12))
+    ).astype(np.float32) / 255.0 * strength
+    return np.clip(1.0 - (1.0 - f32) * (1.0 - blurred), 0.0, 1.0)
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -134,7 +275,8 @@ def _apply_breathe(frame: np.ndarray, t: float,
 #  Font loading helpers
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-WORDS_PER_KARAOKE_LINE = 4
+WORDS_PER_KARAOKE_LINE = 6  # rendered as 2 rows of 3
+WORDS_PER_ROW          = 3
 _font_cache: dict[tuple, ImageFont.FreeTypeFont] = {}
 
 
@@ -231,36 +373,36 @@ def _render_full_caption_overlay(
     """
     Render complete caption overlay for timestamp *t*.
 
-    TOP    — small warm-ivory Stoic quote, fixed for entire video duration.
-    BOTTOM — karaoke line (4 words), active word highlighted in amber/gold.
+    TOP    — Stoic quote, ivory text.
+    BOTTOM — 2 rows × 3 words; active word amber/gold, rest white. No appear/hide.
 
     Returns RGBA uint8 array (h, w, 4).
     """
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw   = ImageDraw.Draw(canvas)
 
-    # ── TOP: Fixed quote ─────────────────────────────────────────
-    q_font = _get_system_font(40, bold=False)
-    q_wrap = textwrap.wrap(f'"{quote_text}"', width=36)
+    # ── TOP: Fixed quote ───────────────────────────────────────────
+    q_font = _get_system_font(48, bold=False)
+    q_wrap = textwrap.wrap(f'"{quote_text}"', width=34)
     for i, line in enumerate(q_wrap[:3]):
         bbox = q_font.getbbox(line)
         tw   = bbox[2] - bbox[0]
         tx   = (w - tw) // 2
-        ty   = 58 + i * 52
-        draw.text((tx + 2, ty + 2), line, font=q_font, fill=(0, 0, 0, 160))       # shadow
-        draw.text((tx, ty),         line, font=q_font, fill=(240, 228, 196, 210))  # ivory
+        ty   = 140 + i * 62   # shifted a bit downward
+        draw.text((tx + 2, ty + 2), line, font=q_font, fill=(0, 0, 0, 160))
+        draw.text((tx, ty),         line, font=q_font, fill=(240, 228, 196, 220))
 
-    # ── BOTTOM: Karaoke line ──────────────────────────────────────
+    # -- BOTTOM: 2-row karaoke block -----------------------------------------
     if not karaoke_lines:
         return np.array(canvas)
 
-    # Find the line active at time t
+    # Show active line; fall back to next upcoming line
     active_line = None
     for line in karaoke_lines:
-        if line["start"] - 0.15 <= t <= line["end"] + 0.4:
+        if line["start"] - 0.15 <= t <= line["end"] + 0.5:
             active_line = line
             break
-    if active_line is None:                        # show next upcoming line
+    if active_line is None:
         for line in karaoke_lines:
             if line["start"] > t:
                 active_line = line
@@ -269,56 +411,48 @@ def _render_full_caption_overlay(
         return np.array(canvas)
 
     SPACE_PX = 18
-    k_reg    = _get_system_font(76, bold=False)
-    k_bold   = _get_system_font(82, bold=True)
+    ROW_GAP  = 96
+    k_font   = _get_system_font(74, bold=False)
+    y_start  = int(h * 0.70)
 
-    # Build per-word colors + fonts
-    word_layout: list[dict] = []
-    for wd in active_line["words"]:
-        is_active = wd["start"] - 0.08 <= t <= wd["end"] + 0.08
-        is_past   = wd["end"]   < t - 0.08
-        if is_active:
-            color, font = (255, 210, 40, 255),   k_bold   # amber/gold highlight
-        elif is_past:
-            color, font = (200, 200, 200, 220),  k_reg    # grey — already spoken
-        else:
-            color, font = (255, 255, 255, 255),  k_reg    # white — upcoming
-        bbox = font.getbbox(wd["word"])
-        word_layout.append({"word": wd["word"], "color": color, "font": font,
-                             "w": bbox[2] - bbox[0], "h": bbox[3] - bbox[1]})
+    all_words = active_line["words"]
+    rows = [all_words[i : i + WORDS_PER_ROW] for i in range(0, len(all_words), WORDS_PER_ROW)]
 
-    total_w = sum(itm["w"] for itm in word_layout) + SPACE_PX * max(0, len(word_layout) - 1)
+    for row_idx, row_words in enumerate(rows):
+        y_pos = y_start + row_idx * ROW_GAP
 
-    # Scale down if line is too wide
-    max_w = int(w * 0.88)
-    if total_w > max_w and word_layout:
-        scale   = max_w / total_w
-        k_reg   = _get_system_font(max(40, int(76 * scale)), bold=False)
-        k_bold  = _get_system_font(max(42, int(82 * scale)), bold=True)
-        for itm in word_layout:
-            itm["font"] = k_bold if itm["color"][1] < 220 else k_reg   # amber → bold
-            bbox = itm["font"].getbbox(itm["word"])
-            itm["w"] = bbox[2] - bbox[0]
-            itm["h"] = bbox[3] - bbox[1]
+        word_layout: list[dict] = []
+        for wd in row_words:
+            is_active = wd["start"] - 0.08 <= t <= wd["end"] + 0.08
+            color = (255, 210, 40, 255) if is_active else (255, 255, 255, 230)
+            bbox  = k_font.getbbox(wd["word"])
+            word_layout.append({"word": wd["word"], "color": color, "font": k_font,
+                                 "w": bbox[2] - bbox[0]})
+
         total_w = sum(itm["w"] for itm in word_layout) + SPACE_PX * max(0, len(word_layout) - 1)
 
-    x     = (w - total_w) // 2
-    y_pos = int(h * 0.76)
+        max_w = int(w * 0.88)
+        if total_w > max_w and word_layout:
+            scale = max_w / total_w
+            nf    = _get_system_font(max(40, int(74 * scale)), bold=False)
+            for itm in word_layout:
+                itm["font"] = nf
+                itm["w"]    = nf.getbbox(itm["word"])[2] - nf.getbbox(itm["word"])[0]
+            total_w = sum(itm["w"] for itm in word_layout) + SPACE_PX * max(0, len(word_layout) - 1)
 
-    for itm in word_layout:
-        word  = itm["word"]
-        color = itm["color"]
-        font  = itm["font"]
-        # Thick stroke / outline
-        for ox in range(-3, 4):
-            for oy in range(-3, 4):
-                if ox == 0 and oy == 0:
-                    continue
-                draw.text((x + ox, y_pos + oy), word, font=font, fill=(0, 0, 0, 210))
-        draw.text((x, y_pos), word, font=font, fill=color)
-        x += itm["w"] + SPACE_PX
+        x = (w - total_w) // 2
+        for itm in word_layout:
+            color, font, word = itm["color"], itm["font"], itm["word"]
+            for ox in range(-3, 4):
+                for oy in range(-3, 4):
+                    if ox == 0 and oy == 0:
+                        continue
+                    draw.text((x + ox, y_pos + oy), word, font=font, fill=(0, 0, 0, 210))
+            draw.text((x, y_pos), word, font=font, fill=color)
+            x += itm["w"] + SPACE_PX
 
     return np.array(canvas)
+
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -386,6 +520,8 @@ class HandsEngine:
         zoom_end: float = 1.12,
         pan_x: float = 0.0,
         pan_y: float = 0.0,
+        effect_type: str = "grain",   # one of: grain | flakes | rays | glow
+        effect_seed: int = 0,
     ):
         """
         Wrap a static image into a moviepy VideoClip with:
@@ -399,27 +535,57 @@ class HandsEngine:
         W, H = config.VIDEO_WIDTH, config.VIDEO_HEIGHT
         vignette = _create_vignette(W, H)
 
+        # Initialise scene-specific effect (outside closure for efficiency)
+        if effect_type == "grain":
+            grain_tiles = _get_grain_tiles(W, H)
+            N_TILES     = len(grain_tiles)
+            GRAIN_STR   = 0.32
+            _fx         = None
+        elif effect_type == "flakes":
+            _fx         = _FlakeEffect(W, H, seed=effect_seed)
+            grain_tiles = None
+        elif effect_type == "rays":
+            _fx         = _RaysEffect(W, H, seed=effect_seed)
+            grain_tiles = None
+        else:  # glow
+            _fx         = None
+            grain_tiles = None
+
         def make_frame(t: float) -> np.ndarray:
             frame = img_array.copy()
 
-            # 1) Ken Burns
+            # 1) Ken Burns zoom + drift pan
             frame = _apply_ken_burns(frame, t, duration, zoom_start, zoom_end, pan_x, pan_y)
 
+            # 2-5) All compositing in float32 — single uint8 cast at end preserves quality
+            f32 = frame.astype(np.float32) / 255.0
+
             # 2) Breathe pulsation
-            frame = _apply_breathe(frame, t, amplitude=0.025, freq=0.2)
+            f32 = np.clip(f32 * (1.0 + 0.025 * math.sin(2 * math.pi * 0.2 * t)), 0.0, 1.0)
 
             # 3) Darken colour grade
-            frame = np.clip(frame.astype(np.float32) * config.DARKEN_FACTOR, 0, 255).astype(np.uint8)
+            f32 = f32 * config.DARKEN_FACTOR
 
-            # 4) Vignette overlay
-            frame = np.clip(frame.astype(np.float32) * vignette, 0, 255).astype(np.uint8)
+            # 4) Vignette
+            f32 = np.clip(f32 * vignette, 0.0, 1.0)
 
-            # 5) Film grain — screen blend (visible on dark AND bright areas)
-            noise = np.random.normal(0, 22.0, (H, W, 3)).astype(np.float32)
-            f32   = frame.astype(np.float32)
-            frame = np.clip(f32 + noise * (1.0 - f32 / 255.0), 0, 255).astype(np.uint8)
+            # 5) Scene-specific visual effect (each scene gets its own effect type)
+            if effect_type == "grain":
+                grain = grain_tiles[int(t * config.VIDEO_FPS) % N_TILES]
+                f32   = np.clip(1.0 - (1.0 - f32) * (1.0 - grain * GRAIN_STR), 0.0, 1.0)
+            elif effect_type == "flakes":
+                flakes = _fx.render(t)
+                f32    = np.clip(1.0 - (1.0 - f32) * (1.0 - flakes * 0.75), 0.0, 1.0)
+            elif effect_type == "rays":
+                rays = _fx.render(t)
+                f32  = np.clip(1.0 - (1.0 - f32) * (1.0 - rays), 0.0, 1.0)
+            else:  # glow
+                f32 = _apply_glow_bloom(f32, strength=0.22)
 
-            # 6) Karaoke caption overlay
+            # Single float→uint8 conversion (proper rounding)
+            frame = (f32 * 255.0 + 0.5).astype(np.uint8)
+
+            # 6) Bake karaoke captions via PIL alpha_composite (after grain = text stays clean)
             global_t = t + time_offset
             cap_rgba  = _render_full_caption_overlay(W, H, karaoke_lines, quote_text, global_t)
             base_img  = Image.fromarray(frame).convert("RGBA")
@@ -438,6 +604,7 @@ class HandsEngine:
         audio_path: str | Path,
         quote_text: str,
         output_path: str | Path,
+        topic: str = "",
     ) -> Path:
         """
         Build the final Shorts video.
@@ -486,14 +653,23 @@ class HandsEngine:
         ]
         random.shuffle(effect_presets)
 
+        # Assign a distinct effect to every scene — never repeat two in a row
+        scene_effects = ["flakes", "rays", "glow"]
+        random.shuffle(scene_effects)
+        rng_seed_base = random.randint(0, 9999)
+
         scene_clips = []
         for i, arr in enumerate(arrays):
-            preset = effect_presets[i % len(effect_presets)]
+            preset  = effect_presets[i % len(effect_presets)]
+            etype   = scene_effects[i % len(scene_effects)]
+            logger.info("Scene %d/%d — effect: %s", i + 1, n_images, etype)
             clip = self._make_scene_clip(
                 arr, scene_dur,
                 karaoke_lines=karaoke_lines,
                 quote_text=quote_text,
                 time_offset=i * step,
+                effect_type=etype,
+                effect_seed=rng_seed_base + i,
                 **preset,
             )
             scene_clips.append(clip)
@@ -515,7 +691,7 @@ class HandsEngine:
         final_video = final_video.with_fps(config.VIDEO_FPS)
 
         # ── Mix background music ─────────────────────────────────
-        mixed_audio = self._mix_bg_music(audio_clip, total_duration)
+        mixed_audio = self._mix_bg_music(audio_clip, total_duration, topic=topic)
         final_video = final_video.with_audio(mixed_audio)
 
         # ── Export ───────────────────────────────────────────────
@@ -540,38 +716,80 @@ class HandsEngine:
         return output_path
 
     # ── background music mixer ────────────────────────
-    def _mix_bg_music(self, voice_clip, total_duration: float):
-        """Mix voiceover with ambient music at low volume.
-        Auto-generates a procedural drone if assets/music/ is empty.
+    def _mix_bg_music(self, voice_clip, total_duration: float, topic: str = ""):
         """
-        mp         = _moviepy()
-        music_dir  = config.BASE_DIR / "assets" / "music"
+        Mix voiceover with:
+          1. Main BGM  — _pinned_bgm.* (user’s chosen Stoic track from YT)
+                          falls back to yt-dlp / generated drone if absent.
+          2. Thunder   — _thunder.* at very low volume (random start each video).
+        """
+        mp        = _moviepy()
+        music_dir = config.BASE_DIR / "assets" / "music"
         music_dir.mkdir(parents=True, exist_ok=True)
-        music_files = (
-            list(music_dir.glob("*.mp3")) +
-            [p for p in music_dir.glob("*.wav") if not p.name.startswith("_")]
+
+        # ── 1. Choose main BGM track ──────────────────────────────────
+        pinned = (
+            list(music_dir.glob("_pinned_bgm.m4a")) +
+            list(music_dir.glob("_pinned_bgm.webm")) +
+            list(music_dir.glob("_pinned_bgm.mp3")) +
+            list(music_dir.glob("_pinned_bgm.wav"))
         )
+        if pinned:
+            main_path = pinned[0]
+            logger.info("Using pinned BGM: %s", main_path.name)
+        else:
+            from engines.music import ensure_track
+            main_path = ensure_track(topic)
+            if main_path is None:
+                gen_path = music_dir / "_auto_ambient.wav"
+                if not gen_path.exists():
+                    _generate_ambient_music(gen_path, duration=max(total_duration + 15, 120.0))
+                main_path = gen_path
 
-        if not music_files:
-            gen_path = music_dir / "_auto_ambient.wav"
-            if not gen_path.exists():
-                _generate_ambient_music(gen_path, duration=max(total_duration + 15, 120.0))
-            music_files = [gen_path]
-
-        track_path = random.choice(music_files)
-        logger.info("Background music: %s", track_path.name)
-
+        audio_layers = [voice_clip]
         try:
-            music = mp.AudioFileClip(str(track_path))
-            if music.duration < total_duration:
-                loops = int(total_duration / music.duration) + 1
-                music = mp.concatenate_audioclips([music] * loops)
-            music = music.subclipped(0, total_duration)
+            music = mp.AudioFileClip(str(main_path))
+            BGM_START = 12.0  # skip intro — clip from 12s where it gets interesting
+            if music.duration > BGM_START + total_duration:
+                music = music.subclipped(BGM_START, BGM_START + total_duration)
+            else:
+                # Track shorter than needed after offset — loop then slice
+                if music.duration < total_duration:
+                    loops = int(total_duration / music.duration) + 2
+                    music = mp.concatenate_audioclips([music] * loops)
+                music = music.subclipped(min(BGM_START, music.duration * 0.1), None)
+                music = music.subclipped(0, total_duration)
             music = music.with_volume_scaled(config.BG_MUSIC_VOLUME)
-            return mp.CompositeAudioClip([voice_clip, music])
+            audio_layers.append(music)
+            logger.info("BGM layer ready (%s, start=%.0fs, vol=%.0f%%)",
+                        main_path.name, BGM_START, config.BG_MUSIC_VOLUME * 100)
         except Exception as exc:
-            logger.warning("Background music failed (%s) — voice only.", exc)
+            logger.warning("Main BGM failed (%s) — voice only.", exc)
             return voice_clip
+
+        # ── 2. Thunder overlay (random start for variety) ───────────────
+        thunder_files = (
+            list(music_dir.glob("_thunder.m4a")) +
+            list(music_dir.glob("_thunder.webm")) +
+            list(music_dir.glob("_thunder.mp3")) +
+            list(music_dir.glob("_thunder.wav"))
+        )
+        if thunder_files:
+            try:
+                thunder   = mp.AudioFileClip(str(thunder_files[0]))
+                max_start = max(0.0, thunder.duration - total_duration)
+                t_start   = random.uniform(0.0, max_start) if max_start > 2 else 0.0
+                if thunder.duration - t_start < total_duration:
+                    loops   = int(total_duration / thunder.duration) + 2
+                    thunder = mp.concatenate_audioclips([thunder] * loops)
+                thunder = thunder.subclipped(t_start, t_start + total_duration)
+                thunder = thunder.with_volume_scaled(0.022)   # very subtle rumble
+                audio_layers.append(thunder)
+                logger.info("Thunder layer: start=%.1fs", t_start)
+            except Exception as exc:
+                logger.warning("Thunder overlay failed (%s) — skipped.", exc)
+
+        return mp.CompositeAudioClip(audio_layers)
 
     # ── DB-aware method ────────────────────────────────
     def process(self, video: Video) -> Video:
@@ -579,9 +797,10 @@ class HandsEngine:
         image_paths = json.loads(video.image_paths)
         audio_path = video.audio_path
         quote_text = video.quote
+        topic      = video.topic or ""
 
         out_file = config.OUTPUT_DIR / f"video_{video.id}" / f"short_{video.id}.mp4"
-        self.assemble(image_paths, audio_path, quote_text, out_file)
+        self.assemble(image_paths, audio_path, quote_text, out_file, topic=topic)
 
         session = get_session()
         try:
