@@ -122,6 +122,20 @@ def _step_render(video: Video, logger) -> Video:
     return video
 
 
+def _step_upload(video: Video, logger) -> Video:
+    """Upload the rendered MP4 to YouTube via the Uploader engine."""
+    from engines.uploader import UploaderEngine
+
+    uploader = UploaderEngine()
+    console.rule("[bold cyan]Uploader Engine — YouTube upload (private)")
+    video = uploader.process(video)
+    console.print(
+        f"  [green]✓[/green] Uploaded to YouTube (private) → "
+        f"https://youtu.be/{video.youtube_id}"
+    )
+    return video
+
+
 # ─────────────────────────────────────────────
 # State machine dispatcher
 # ─────────────────────────────────────────────
@@ -131,6 +145,7 @@ _STEP_MAP = {
     Status.SCRIPT:  _step_audio,
     Status.AUDIO:   _step_visuals,
     Status.VISUALS: _step_render,
+    Status.RENDER:  _step_upload,
 }
 
 
@@ -157,6 +172,7 @@ def _run_pipeline(video: Video, logger):
         console.rule("[bold green]Pipeline complete")
         console.print(
             f"  Final MP4  : [bold]{video.video_path}[/bold]\n"
+            f"  YouTube    : https://youtu.be/{video.youtube_id or 'N/A'}\n"
             f"  Project ID : {video.id}\n"
             f"  Title      : {video.title}"
         )
@@ -182,6 +198,7 @@ def _show_status():
     table.add_column("Topic", max_width=40)
     table.add_column("Title", max_width=40)
     table.add_column("Status")
+    table.add_column("YouTube", max_width=30)
     table.add_column("Video Path", max_width=50)
 
     status_colors = {
@@ -189,7 +206,8 @@ def _show_status():
         Status.SCRIPT:  "cyan",
         Status.AUDIO:   "magenta",
         Status.VISUALS: "yellow",
-        Status.RENDER:  "green",
+        Status.RENDER:  "bright_yellow",
+        Status.UPLOAD:  "green",
         Status.FAILED:  "red",
     }
 
@@ -200,6 +218,7 @@ def _show_status():
             v.topic or "—",
             v.title or "—",
             f"[{color}]{v.status.value}[/{color}]",
+            f"youtu.be/{v.youtube_id}" if v.youtube_id else "—",
             v.video_path or "—",
         )
 
@@ -234,12 +253,29 @@ def main():
     # ── Find or create a project ──
     video = None
     if not args.new:
-        video = get_next_pending()
-        if video:
+        # First check for videos awaiting upload (RENDER status)
+        session = get_session()
+        render_video = (
+            session.query(Video)
+            .filter(Video.status == Status.RENDER)
+            .order_by(Video.id.asc())
+            .first()
+        )
+        session.close()
+
+        if render_video:
+            video = render_video
             console.print(
                 f"[yellow]Resuming project #{video.id}[/yellow] "
-                f"(status={video.status.value})"
+                f"(status={video.status.value} — ready for upload)"
             )
+        else:
+            video = get_next_pending()
+            if video:
+                console.print(
+                    f"[yellow]Resuming project #{video.id}[/yellow] "
+                    f"(status={video.status.value})"
+                )
 
     if video is None:
         console.print("[cyan]No pending project — creating a new one…[/cyan]")

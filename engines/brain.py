@@ -104,7 +104,7 @@ class BrainEngine:
         raw = self._send_message(config.SCRIPT_CHAT_URL, prompt)
         data = self._extract_json(raw)
 
-        required = {"title", "quote", "elaboration", "image_prompts"}
+        required = {"title", "quote", "elaboration", "image_prompts", "hook", "cta", "description", "tags"}
         if not required.issubset(data.keys()):
             raise ValueError(f"Script JSON missing keys: {required - data.keys()}")
 

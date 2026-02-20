@@ -6,3 +6,5 @@
 /__pycache__
 *.pyc
 videos.db
+client_secret.json
+yt_token.json

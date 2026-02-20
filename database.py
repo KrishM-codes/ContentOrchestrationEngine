@@ -23,7 +23,8 @@ class Status(str, enum.Enum):
     SCRIPT   = "script"     # script ready, awaiting audio
     AUDIO    = "audio"      # audio done, awaiting visuals
     VISUALS  = "visuals"    # images downloaded, awaiting render
-    RENDER   = "render"     # video assembled, pipeline complete
+    RENDER   = "render"     # video assembled, awaiting upload
+    UPLOAD   = "upload"     # uploaded to YouTube — pipeline complete
     FAILED   = "failed"     # something broke — inspect logs
 
 
@@ -56,6 +57,7 @@ class Video(Base):
     audio_path    = Column(String(1024), nullable=True)
     image_paths   = Column(Text, nullable=True)    # JSON list of local file paths
     video_path    = Column(String(1024), nullable=True)
+    youtube_id    = Column(String(64), nullable=True)    # YouTube video ID after upload
 
     # Pipeline state
     status        = Column(SAEnum(Status), default=Status.TOPIC, nullable=False)
@@ -106,7 +108,7 @@ def get_next_pending() -> "Video | None":
     with Session() as s:
         return (
             s.query(Video)
-            .filter(Video.status.notin_([Status.RENDER, Status.FAILED]))
+            .filter(Video.status.notin_([Status.UPLOAD, Status.RENDER, Status.FAILED]))
             .order_by(Video.id.asc())
             .first()
         )

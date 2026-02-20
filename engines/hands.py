@@ -650,18 +650,24 @@ class HandsEngine:
             {"zoom_start": 1.0,  "zoom_end": 1.08, "pan_x":  0.0, "pan_y":  0.7},
             {"zoom_start": 1.08, "zoom_end": 1.0,  "pan_x":  0.5, "pan_y":  0.0},
             {"zoom_start": 1.0,  "zoom_end": 1.15, "pan_x": -0.6, "pan_y":  0.4},
+            {"zoom_start": 1.03, "zoom_end": 1.10, "pan_x":  0.3, "pan_y": -0.6},
+            {"zoom_start": 1.10, "zoom_end": 1.0,  "pan_x": -0.3, "pan_y":  0.5},
         ]
         random.shuffle(effect_presets)
 
-        # Assign a distinct effect to every scene — never repeat two in a row
-        scene_effects = ["flakes", "rays", "glow"]
-        random.shuffle(scene_effects)
+        # Pool of visual effects — cycle so consecutive scenes differ
+        _ALL_EFFECTS = ["flakes", "rays", "glow", "grain"]
+        scene_effects = []
+        for i in range(n_images):
+            # Pick from pool but never repeat the previous effect
+            pool = [e for e in _ALL_EFFECTS if not scene_effects or e != scene_effects[-1]]
+            scene_effects.append(random.choice(pool))
         rng_seed_base = random.randint(0, 9999)
 
         scene_clips = []
         for i, arr in enumerate(arrays):
             preset  = effect_presets[i % len(effect_presets)]
-            etype   = scene_effects[i % len(scene_effects)]
+            etype   = scene_effects[i]
             logger.info("Scene %d/%d — effect: %s", i + 1, n_images, etype)
             clip = self._make_scene_clip(
                 arr, scene_dur,
@@ -675,6 +681,8 @@ class HandsEngine:
             scene_clips.append(clip)
 
         # ── Manual cross-fade assembly (reliable in moviepy 2.x) ─
+        fade_sec = getattr(config, "FADE_TO_BLACK", 1.2)
+
         def make_final_frame(t: float) -> np.ndarray:
             idx   = min(int(t / step), n_images - 1)
             s_t   = t - idx * step
@@ -684,8 +692,16 @@ class HandsEngine:
                 next_t = max(0.0, s_t - (scene_dur - crossfade))
                 fa     = scene_clips[idx].get_frame(min(s_t, scene_dur - 0.001))
                 fb     = scene_clips[idx + 1].get_frame(min(next_t, scene_dur - 0.001))
-                return ((1.0 - blend) * fa + blend * fb).astype(np.uint8)
-            return scene_clips[idx].get_frame(min(s_t, scene_dur - 0.001))
+                frame  = ((1.0 - blend) * fa + blend * fb).astype(np.uint8)
+            else:
+                frame = scene_clips[idx].get_frame(min(s_t, scene_dur - 0.001))
+
+            # Apply fade-to-black at the very end
+            remaining = total_duration - t
+            if remaining < fade_sec:
+                alpha = max(0.0, remaining / fade_sec)
+                frame = (frame.astype(np.float32) * alpha).astype(np.uint8)
+            return frame
 
         final_video = mp.VideoClip(make_final_frame, duration=total_duration, is_mask=False)
         final_video = final_video.with_fps(config.VIDEO_FPS)

@@ -157,18 +157,83 @@ class VoiceEngine:
         #     pitch_semitones=config.VOICE_PITCH_SEMITONES,
         # )
 
-        sf.write(str(out_path), samples, int(sr*config.VOICE_SPEED))
-        logger.info("Audio saved → %s  (%.1f s)", out_path, len(samples) / (sr*config.VOICE_SPEED))
+        sf.write(str(out_path), samples, int(sr * config.VOICE_SPEED))
+        logger.info("Audio saved → %s  (%.1f s)", out_path, len(samples) / (sr * config.VOICE_SPEED))
+        return out_path
+
+    # ── synthesize with dramatic pauses: hook → quote → elaboration → cta ──
+    def _synthesize_with_pause(
+        self, hook: str, quote: str, elaboration: str, cta: str,
+        out_path: str | Path,
+    ) -> Path:
+        """
+        Synthesize narration in four parts with silence gaps between each:
+          hook → HOOK_PAUSE → quote → QUOTE_PAUSE → elaboration → ELAB_PAUSE → cta
+        Creates cinematic pacing with dramatic beats between sections.
+        """
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        kokoro = self._get_kokoro()
+        parts: list[np.ndarray] = []
+        effective_sr: int | None = None
+
+        def _tts(label: str, text: str) -> np.ndarray:
+            nonlocal effective_sr
+            logger.info("TTS → %s (%d chars)…", label, len(text))
+            samples, sr = kokoro.create(
+                text, voice=config.VOICE_MODEL, speed=config.VOICE_SPEED, lang="en-us"
+            )
+            if effective_sr is None:
+                effective_sr = int(sr * config.VOICE_SPEED)
+            return samples
+
+        def _silence(seconds: float) -> np.ndarray:
+            logger.info("  ↳ pause %.2fs", seconds)
+            return np.zeros(int(effective_sr * seconds), dtype=np.float32)
+
+        # --- Section 1: Hook ---
+        if hook and hook.strip():
+            parts.append(_tts("hook", hook))
+            parts.append(_silence(config.HOOK_PAUSE_SEC))
+
+        # --- Section 2: Quote ---
+        parts.append(_tts("quote", quote))
+        parts.append(_silence(config.QUOTE_PAUSE_SEC))
+
+        # --- Section 3: Elaboration ---
+        parts.append(_tts("elaboration", elaboration))
+
+        # --- Section 4: CTA ---
+        if cta and cta.strip():
+            parts.append(_silence(config.ELAB_PAUSE_SEC))
+            parts.append(_tts("cta", cta))
+
+        # --- Concatenate & write ---
+        combined = np.concatenate(parts)
+        sf.write(str(out_path), combined, effective_sr)
+        duration = len(combined) / effective_sr
+        logger.info("Audio saved → %s  (%.1f s)", out_path, duration)
         return out_path
 
     # ── DB-aware method ────────────────────────────────
     def process(self, video: Video) -> Video:
         """Generate voiceover for a Video row and advance status to AUDIO."""
-        # Build the narration text: quote + elaboration
-        narration = f"{video.quote}\n\n{video.elaboration}"
+        import json as _json
+
+        # Extract hook + cta from script_json (new projects have them; older ones don't)
+        hook = ""
+        cta = ""
+        if video.script_json:
+            try:
+                script = _json.loads(video.script_json)
+                hook = script.get("hook", "")
+                cta = script.get("cta", "")
+            except Exception:
+                pass
 
         out_file = config.OUTPUT_DIR / f"video_{video.id}" / "voiceover.wav"
-        self.synthesize(narration, out_file)
+        self._synthesize_with_pause(hook, video.quote, video.elaboration, cta, out_file)
 
         session = get_session()
         try:
